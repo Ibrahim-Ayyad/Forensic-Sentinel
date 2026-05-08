@@ -21,7 +21,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
 # ─── CONFIGURATION ───────────────────────────────────────────────────────────
-GROQ_API_KEY    = os.environ.get("GROQ_API_KEY", "")
+GROQ_API_KEY    = os.environ.get("GROQ_API_KEY", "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")
 GROQ_MODEL      = "llama-3.3-70b-versatile"
 APP_NAME        = "ForensicSentinel V4"
 APP_VERSION     = "4.3.0"
