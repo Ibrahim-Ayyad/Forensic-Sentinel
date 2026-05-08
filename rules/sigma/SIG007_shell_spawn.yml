@@ -1,0 +1,8 @@
+id: SIG007
+title: Shell Spawned by Web Process
+severity: CRITICAL
+description: Shell process spawned during emulation, possibly via command injection in web interface or init script.
+logic: all
+keywords:
+  - execve
+  - /bin/sh

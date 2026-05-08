@@ -1,0 +1,11 @@
+id: SIG003
+title: Backdoor Account in passwd
+severity: CRITICAL
+description: Non-standard user with shell access or UID 0 detected in /etc/passwd. Indicates potential backdoor account.
+logic: any
+keywords:
+  - :0:0:
+  - :/bin/sh
+  - :/bin/ash
+  - :/bin/bash
+  - iotgoat

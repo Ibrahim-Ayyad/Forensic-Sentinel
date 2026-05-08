@@ -1,0 +1,10 @@
+id: SIG001
+title: Telnet Service Enabled
+severity: HIGH
+description: Telnet daemon configured or enabled in firmware. Telnet transmits all data including credentials in cleartext.
+logic: any
+keywords:
+  - telnetd
+  - enable_telnet
+  - start_telnet
+  - telnet -p

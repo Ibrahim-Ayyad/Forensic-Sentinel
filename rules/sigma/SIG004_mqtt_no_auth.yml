@@ -1,0 +1,8 @@
+id: SIG004
+title: Unauthenticated MQTT Broker
+severity: HIGH
+description: MQTT broker configured to allow anonymous connections without authentication. Exposes all IoT messages.
+logic: any
+keywords:
+  - allow_anonymous true
+  - allow_anonymous 1

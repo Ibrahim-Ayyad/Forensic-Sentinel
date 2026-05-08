@@ -1,0 +1,9 @@
+id: SIG005
+title: Weak SSH Configuration
+severity: MEDIUM
+description: SSH server configured with insecure settings including root login, empty passwords, or password authentication enabled.
+logic: any
+keywords:
+  - PermitRootLogin yes
+  - PermitEmptyPasswords yes
+  - PasswordAuthentication yes

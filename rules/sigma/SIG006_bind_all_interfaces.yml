@@ -1,0 +1,8 @@
+id: SIG006
+title: Service Bound to All Interfaces
+severity: MEDIUM
+description: Network service bound to 0.0.0.0 exposes the service on all network interfaces, increasing attack surface.
+logic: all
+keywords:
+  - 0.0.0.0
+  - bind(

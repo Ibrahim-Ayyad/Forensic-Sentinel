@@ -1,0 +1,8 @@
+id: SIG010
+title: Root Login via Telnet
+severity: CRITICAL
+description: Root account accessed over an unencrypted Telnet session. Combines two critical vulnerabilities.
+logic: all
+keywords:
+  - telnet
+  - root

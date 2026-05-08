@@ -1,0 +1,10 @@
+id: SIG009
+title: Hardcoded Private Key in Firmware
+severity: CRITICAL
+description: Private key material found embedded in firmware filesystem. This allows attackers to impersonate the device or decrypt communications.
+logic: any
+keywords:
+  - BEGIN RSA PRIVATE KEY
+  - BEGIN EC PRIVATE KEY
+  - BEGIN PRIVATE KEY
+  - BEGIN OPENSSH PRIVATE KEY
