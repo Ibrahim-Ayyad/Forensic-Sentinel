@@ -17,14 +17,17 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.lib import colors
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable,
+    PageBreak, ListFlowable, ListItem, KeepTogether,
+)
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
 # ─── CONFIGURATION ───────────────────────────────────────────────────────────
-GROQ_API_KEY    = os.environ.get("GROQ_API_KEY", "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")
+GROQ_API_KEY    = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL      = "llama-3.3-70b-versatile"
 APP_NAME        = "ForensicSentinel V4"
-APP_VERSION     = "4.3.0"
+APP_VERSION     = "4.4.0"
 
 IOT_PORTS = (
     "21,22,23,25,53,80,443,554,1883,1884,"
@@ -162,6 +165,7 @@ class ForensicSentinel(ctk.CTk):
             "qemu_analysis":   [],          # [{"binary", "arch", "syscalls", "network", "suspicious"}]
             "logs":            [],          # extracted/generated log lines
             "sigma_hits":      [],          # [{"rule", "severity", "log_line", "description"}]
+            "firmware_hashes": {},          # {"path": str, "md5": str, "sha256": str, "sha1": str, "size": int}
         }
 
         self._build_ui()
@@ -523,7 +527,16 @@ class ForensicSentinel(ctk.CTk):
         self._spawn(self._discovery_worker, blocks_report=True)
 
     def _discovery_worker(self):
-        target = self.range_entry.get().strip() or "192.168.1.0/24"
+        # If the user left the field empty, auto-detect the local subnet from
+        # the default route. Falls back to 192.168.1.0/24 only if detection fails.
+        target = self.range_entry.get().strip()
+        if not target:
+            target = self._detect_local_subnet()
+            if target:
+                self.log(f"  ↳ Auto-detected local subnet: {target}", tag="info")
+            else:
+                target = "192.168.1.0/24"
+                self.log(f"  ↳ Could not auto-detect subnet — falling back to {target}", tag="warn")
         self.audit_data["target_range"] = target
         self.audit_data["scan_time"]    = datetime.now().isoformat()
         self.log(f"▸ Network discovery on {target} …", tag="system")
@@ -621,6 +634,41 @@ class ForensicSentinel(ctk.CTk):
         """Reverse-DNS lookup with a short timeout fallback."""
         try:
             return socket.gethostbyaddr(ip)[0]
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _detect_local_subnet() -> str:
+        """
+        Detect the local /N subnet of the default-route interface.
+        Uses `ip route` + `ip addr` to find which subnet the machine is on
+        right now. Returns "" if anything fails or the network is suspiciously
+        large (we cap at /20 to avoid nmap scanning thousands of hosts).
+        Returns e.g. "192.168.43.0/24".
+        """
+        try:
+            import re, ipaddress
+            # 1) Find the interface used for the default route
+            r = subprocess.run(["ip", "route", "show", "default"],
+                               capture_output=True, text=True, timeout=5)
+            m = re.search(r"dev\s+(\S+)", r.stdout)
+            if not m:
+                return ""
+            iface = m.group(1)
+            # 2) Get IP/prefix on that interface
+            r2 = subprocess.run(["ip", "-4", "addr", "show", iface],
+                                capture_output=True, text=True, timeout=5)
+            m2 = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", r2.stdout)
+            if not m2:
+                return ""
+            ip, prefix = m2.group(1), int(m2.group(2))
+            # Safety cap: refuse to suggest scanning more than ~4K hosts.
+            # If you're on a /16 you almost certainly want to enter a smaller
+            # range by hand anyway.
+            if prefix < 20:
+                return ""
+            net = ipaddress.ip_network(f"{ip}/{prefix}", strict=False)
+            return str(net)
         except Exception:
             return ""
 
@@ -1058,6 +1106,34 @@ class ForensicSentinel(ctk.CTk):
         fw_name     = os.path.basename(path)
         extract_dir = os.path.join(base_dir, f"_{fw_name}.extracted")
         is_root     = (os.geteuid() == 0)
+
+        # ── Hash firmware file ────────────────────────────────────────────
+        self.log("  [0/2] Hashing firmware file …", tag="info")
+        try:
+            import hashlib
+            md5    = hashlib.md5()
+            sha1   = hashlib.sha1()
+            sha256 = hashlib.sha256()
+            file_size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    md5.update(chunk)
+                    sha1.update(chunk)
+                    sha256.update(chunk)
+            hashes = {
+                "path":   path,
+                "size":   file_size,
+                "md5":    md5.hexdigest(),
+                "sha1":   sha1.hexdigest(),
+                "sha256": sha256.hexdigest(),
+            }
+            self.audit_data["firmware_hashes"] = hashes
+            self.log(f"  Size  : {file_size:,} bytes  ({file_size / 1024 / 1024:.2f} MB)", tag="info")
+            self.log(f"  MD5   : {hashes['md5']}", tag="info")
+            self.log(f"  SHA-1 : {hashes['sha1']}", tag="info")
+            self.log(f"  SHA-256: {hashes['sha256']}", tag="success")
+        except Exception as e:
+            self.log(f"  ✘ Hashing failed: {e}", tag="error")
 
         # ── Binwalk ──────────────────────────────────────────────────────
         self.log("  [1/2] Running Binwalk extraction …", tag="info")
@@ -1721,39 +1797,166 @@ class ForensicSentinel(ctk.CTk):
         # Report worker is itself report-blocking — prevents double-clicking.
         self._spawn(self._report_worker, blocks_report=True)
 
-    # Sections split into separate API calls to stay under TPM limit
+    # ─── REPORT GENERATION ─────────────────────────────────────────────────
+    # The system prompt establishes the persona and voice used across all
+    # section calls. Each section then adds its own structural instructions.
+    SYSTEM_PROMPT = (
+        "You are a senior IoT security forensics analyst with deep expertise in embedded "
+        "device security, network forensics, and digital evidence handling. Your work "
+        "follows NIST SP 800-86 (Guide to Integrating Forensic Techniques into Incident "
+        "Response) and ISO/IEC 27037 (Guidelines for identification, collection, acquisition "
+        "and preservation of digital evidence).\n\n"
+        "Voice and discipline:\n"
+        "• Factual and evidence-based — every claim must be grounded in the audit data provided.\n"
+        "• Specific over generic — quote exact ports, file paths, rule IDs, IP addresses, and "
+        "host identifiers verbatim from the data.\n"
+        "• Severity rationale required — when assigning a risk level, explain the WHY in one "
+        "clause (e.g. 'HIGH (unauthenticated, network-exploitable, RCE class)').\n"
+        "• Honest about gaps — if a data field is empty or missing, state 'not observed in "
+        "this audit' rather than inventing findings.\n"
+        "• Reference CVE IDs, CWE numbers, or MITRE ATT&CK technique IDs (e.g. T1078, T1021) "
+        "when you genuinely recognise them from the version strings or behaviours in the data. "
+        "Do NOT fabricate CVE numbers.\n"
+        "• No corporate hedging — replace 'may potentially be considered' with direct "
+        "statements. Forensic reports must commit to findings, with confidence levels.\n\n"
+        "Output format (will be parsed by a PDF generator — adhere strictly):\n"
+        "• Section headings: '## N. Title' (e.g. '## 1. Executive Summary'). Always include "
+        "the number.\n"
+        "• Subsection headings: '### Title' (no number).\n"
+        "• Bullet points: '- ' at the start of the line.\n"
+        "• Tables: pipe-delimited with a separator row. Example:\n"
+        "    | Column | Column |\n"
+        "    | --- | --- |\n"
+        "    | data | data |\n"
+        "• Emphasis on critical findings: **bold**.\n"
+        "• File paths, ports, command names, exact strings from evidence: `monospace`."
+    )
+
     REPORT_SECTIONS = [
         {
-            "title": "Executive Summary & Network Analysis",
+            "title": "Executive Summary & Network Findings",
             "prompt_key": "network",
             "instructions": (
-                "Write sections 1 and 2 only:\n"
-                "1. Executive Summary (3-5 sentences covering overall risk)\n"
-                "2. Network Topology & Exposed Devices (list all hosts, their OS, risk)\n"
-                "3. Port & Service Vulnerability Analysis (detail each open port and risk)\n"
+                "Write the following three sections, in order, following the system prompt's "
+                "format rules strictly.\n\n"
+                "## 1. Executive Summary\n"
+                "3 to 5 sentences. Cover, in order: (a) overall security posture in one phrase "
+                "— Critical / High / Moderate / Low risk; (b) the single most serious finding "
+                "by name; (c) total count of HIGH and CRITICAL findings across the audit; "
+                "(d) one sentence characterising the attack surface (e.g. 'two exposed services "
+                "on a routable network'); (e) one sentence on the scope of remediation "
+                "required.\n\n"
+                "## 2. Network Topology & Exposed Devices\n"
+                "For each host in the data, write one paragraph using this structure:\n"
+                "- Open with the IP and device label in **bold**.\n"
+                "- State the inferred role (gateway, IoT endpoint, workstation, server) and "
+                "the basis for the inference (vendor MAC, OS fingerprint, open ports).\n"
+                "- If the OS or vendor reveals a known-vulnerable product family, name it.\n"
+                "- Close with the exposure risk in plain language.\n\n"
+                "## 3. Port & Service Vulnerability Analysis\n"
+                "Group findings by severity, HIGH first. Render as a table with these exact "
+                "columns and a separator row:\n"
+                "| Port | Service | Version | Severity | Attack Vector | CVE/Reference |\n"
+                "Cite CVEs only if you can match them confidently to the version string. For "
+                "vulnerabilities without a public CVE, give the CWE class (e.g. CWE-319 for "
+                "cleartext transmission). After the table, write one paragraph naming the two "
+                "most actionable findings and why."
             ),
         },
         {
-            "title": "Firmware & Dynamic Analysis",
+            "title": "Firmware Static & Dynamic Analysis",
             "prompt_key": "firmware",
             "instructions": (
-                "Write sections 4 and 5 only:\n"
-                "4. Firmware Analysis Findings (binwalk structure, YARA rule hits summary)\n"
-                "5. Dynamic Analysis / QEMU Emulation (syscalls, network binds, behavior)\n"
+                "Write the following two sections, following the system prompt's format rules.\n\n"
+                "## 4. Firmware Static Analysis\n"
+                "Open with a **Chain of Custody** block listing the firmware file path, size, "
+                "MD5, SHA-1, and SHA-256 exactly as provided in the audit data. Format it as a "
+                "small table with two columns (Field | Value). This block serves as the "
+                "cryptographic evidence anchor for the entire firmware analysis.\n"
+                "Then write one paragraph describing the firmware structure based on the binwalk "
+                "output: filesystem type (SquashFS / JFFS2 / CramFS), compression algorithm if "
+                "visible, kernel version if detectable, and any encryption/obfuscation signals.\n"
+                "Then for YARA hits, do NOT enumerate every individual file match — instead:\n"
+                "- Render a table grouping hits by rule:\n"
+                "  | Rule | Hits | Risk Class | Interpretation |\n"
+                "- Below the table, write a paragraph highlighting the top 3 most concerning "
+                "rules and what the hit volume implies. Distinguish between hits in the raw "
+                "firmware blob (low signal — could be padding artefacts) versus hits in "
+                "extracted binaries and config files (high signal — actionable evidence).\n\n"
+                "## 5. Dynamic Analysis (QEMU Emulation)\n"
+                "For each binary in the data, write a subsection:\n"
+                "### `<binary name>` (`<architecture>`)\n"
+                "- Top 5 syscalls as a brief comma-separated list with counts.\n"
+                "- Network behaviour: list each bind/listen/connect call with its port and "
+                "address family. If a listening socket was opened, name the port and the "
+                "service that port conventionally serves.\n"
+                "- Suspicious indicators: list any flagged patterns and what they imply "
+                "(execve → process spawning, /etc/shadow access → credential read, etc.).\n"
+                "- Map to MITRE ATT&CK technique IDs where the behaviour matches (e.g. T1059 "
+                "Command and Scripting Interpreter for shell spawning)."
             ),
         },
         {
-            "title": "Sigma Threat Detection & Risk Matrix",
+            "title": "Threat Detection, Risk Assessment & Remediation",
             "prompt_key": "sigma",
             "instructions": (
-                "Write sections 6, 7 and 8 only:\n"
-                "6. Log & Sigma Threat Detection (each triggered rule, evidence, impact)\n"
-                "7. Risk Matrix — format as: Finding | Severity | Recommendation\n"
-                "8. Prioritised Remediation Roadmap (numbered steps, most critical first)\n"
-                "9. Conclusion (2-3 sentences)\n"
+                "Write the following four sections, following the system prompt's format rules.\n\n"
+                "## 6. Sigma Threat Detection\n"
+                "For each triggered Sigma rule, write a compact entry:\n"
+                "- **`<RULE_ID>` — Title** (Severity)\n"
+                "- Matches: `<count>` across `<count>` source files.\n"
+                "- Evidence: one quoted excerpt from the data using `monospace`.\n"
+                "- Interpretation: what this match means in operational terms — not just a "
+                "restatement of the rule description.\n"
+                "- MITRE ATT&CK mapping if applicable (e.g. T1078 Valid Accounts for default "
+                "credentials, T1021.004 SSH for weak SSH config).\n\n"
+                "## 7. Risk Matrix\n"
+                "A single comprehensive table covering EVERY HIGH and MEDIUM finding from all "
+                "prior sections (network, firmware, dynamic, Sigma). Sort by severity, then by "
+                "CVSS estimate. Use this exact column layout:\n"
+                "| # | Finding | Severity | CVSS | Source | Recommendation |\n"
+                "| --- | --- | --- | --- | --- | --- |\n"
+                "For CVSS, give an estimated score (0.0–10.0) based on the standard vector — "
+                "Attack Vector, Attack Complexity, Privileges Required, User Interaction, "
+                "Confidentiality/Integrity/Availability impact. State '(est.)' to make clear "
+                "the score is an analyst estimate, not from an official vendor advisory.\n\n"
+                "## 8. Prioritised Remediation Roadmap\n"
+                "Numbered list ordered by **risk reduction per unit of effort** (highest first). "
+                "Each item must specify:\n"
+                "- The action in imperative voice (e.g. 'Disable telnetd in `/etc/rc.local`').\n"
+                "- Which finding it addresses, referenced by Risk Matrix row number.\n"
+                "- Estimated effort: Low / Medium / High.\n"
+                "- Verification method: how the remediation can be confirmed effective.\n\n"
+                "## 9. Conclusion & Recommended Next Steps\n"
+                "Two paragraphs. First: residual risk posture assuming the roadmap is "
+                "executed in full. Second: at least one specific recommendation for follow-up "
+                "forensic work — e.g. re-image and re-scan, hash-verify firmware against "
+                "vendor release, or perform full-system QEMU emulation. If chain-of-custody "
+                "concerns apply, cite ISO/IEC 27037 §6."
             ),
         },
     ]
+
+    # ── Helper: single Groq call with automatic 429 retry ─────────────────
+    def _groq_call(self, client, prompt: str, max_tokens: int = 3000) -> str:
+        """Call Groq API once, retry once on rate-limit. Returns response text."""
+        kwargs = dict(
+            model=GROQ_MODEL,
+            messages=[
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user",   "content": prompt},
+            ],
+            temperature=0.25,
+            max_tokens=max_tokens,
+        )
+        try:
+            return client.chat.completions.create(**kwargs).choices[0].message.content
+        except Exception as e:
+            if "429" in str(e) or "rate_limit" in str(e):
+                self.log("  Rate limited — waiting 30s before retry …", tag="warn")
+                time.sleep(30)
+                return client.chat.completions.create(**kwargs).choices[0].message.content
+            raise
 
     def _report_worker(self):
         self.log("▸ Groq AI report — staggered multi-section mode …", tag="system")
@@ -1765,72 +1968,112 @@ class ForensicSentinel(ctk.CTk):
             return
 
         try:
-            client     = Groq(api_key=GROQ_API_KEY)
-            base_data  = self._build_data_context()
-            sections   = []
-            delay      = 12   # seconds between requests (free tier ~10 RPM)
+            client    = Groq(api_key=GROQ_API_KEY)
+            base_data = self._build_data_context()
+            sections  = []          # body sections (network, firmware, threats)
+            delay     = 12          # seconds between requests (free tier ~10 RPM)
 
+            # ── Pass 1: generate the three body sections ──────────────────
+            total = len(self.REPORT_SECTIONS)
             for i, section in enumerate(self.REPORT_SECTIONS):
                 if self.stop_event.is_set(): break
 
-                self.log(f"  [{i+1}/{len(self.REPORT_SECTIONS)}] Requesting: {section['title']} …", tag="info")
-
-                # Build a focused prompt with only relevant data for this section
+                self.log(f"  [{i+1}/{total+1}] Requesting: {section['title']} …", tag="info")
                 prompt = (
-                    f"You are a senior IoT security forensics expert.\n"
-                    f"Write ONLY the following sections based on the audit data below.\n\n"
-                    f"{section['instructions']}\n"
-                    f"Be concise, technical, and professional.\n\n"
+                    f"{section['instructions']}\n\n"
                     f"═══════════ AUDIT DATA ═══════════\n"
                     f"{base_data[section['prompt_key']]}\n"
                     f"══════════════════════════════════\n"
                 )
-
                 try:
-                    response = client.chat.completions.create(
-                        model=GROQ_MODEL,
-                        messages=[
-                            {"role": "system", "content": "You are a senior IoT security forensics expert."},
-                            {"role": "user",   "content": prompt},
-                        ],
-                        temperature=0.3,
-                        max_tokens=2000,
-                    )
-                    text = response.choices[0].message.content
+                    text = self._groq_call(client, prompt)
                     sections.append(f"\n{'='*60}\n{section['title'].upper()}\n{'='*60}\n{text}")
                     self.log(f"  ✔ Section {i+1} received ({len(text)} chars)", tag="success")
-
                 except Exception as e:
-                    err = str(e)
-                    self.log(f"  ✘ Section {i+1} failed: {err}", tag="error")
-                    if "429" in err or "rate_limit" in err:
-                        self.log(f"  Rate limited — waiting 30s before retry …", tag="warn")
-                        time.sleep(30)
-                        try:
-                            response = client.chat.completions.create(
-                                model=GROQ_MODEL,
-                                messages=[
-                                    {"role": "system", "content": "You are a senior IoT security forensics expert."},
-                                    {"role": "user",   "content": prompt},
-                                ],
-                                temperature=0.3,
-                                max_tokens=2000,
-                            )
-                            text = response.choices[0].message.content
-                            sections.append(f"\n{'='*60}\n{section['title'].upper()}\n{'='*60}\n{text}")
-                            self.log(f"  ✔ Section {i+1} received after retry", tag="success")
-                        except Exception as e2:
-                            sections.append(f"\n[Section {i+1} failed: {e2}]")
+                    self.log(f"  ✘ Section {i+1} failed: {e}", tag="error")
+                    sections.append(f"\n[Section {i+1} failed: {e}]")
 
-                # Wait between requests to respect TPM limit
-                if i < len(self.REPORT_SECTIONS) - 1:
+                if i < total - 1:
                     self.log(f"  Waiting {delay}s before next section …", tag="info")
                     time.sleep(delay)
 
-            # Save PDF to a generic, sudo-aware location.
+            # ── Pass 2: correlated executive summary ──────────────────────
+            if not self.stop_event.is_set():
+                self.log(f"  [{total+1}/{total+1}] Requesting: Correlated Executive Summary …",
+                         tag="info")
+                self.log(f"  Waiting {delay}s before correlation pass …", tag="info")
+                time.sleep(delay)
+
+                corr_ctx  = self._build_correlation_context()
+                body_text = "\n\n".join(sections)
+
+                corr_prompt = (
+                    "You have just completed three analysis sections for an IoT forensic audit. "
+                    "Your task now is to write a single correlated executive summary that synthesises "
+                    "ALL findings across network, firmware, and threat detection into a unified "
+                    "threat narrative. This replaces any earlier draft executive summary.\n\n"
+
+                    "## 0. Correlated Executive Summary\n\n"
+
+                    "### 0.1 Overall Risk Verdict\n"
+                    "One sentence: overall posture (Critical / High / Moderate / Low) with the "
+                    "justification. Base this on the HIGHEST severity finding anywhere in the audit, "
+                    "not just the network scan.\n\n"
+
+                    "### 0.2 Cross-Module Finding Correlations\n"
+                    "This is the most important subsection. Identify every case where two or more "
+                    "modules produced evidence pointing to the same underlying threat. For each "
+                    "correlated cluster:\n"
+                    "- Give the cluster a short threat label in **bold** (e.g. **Active Backdoor "
+                    "Infrastructure**, **Credential Exposure**, **Persistent Remote Access**).\n"
+                    "- List the specific evidence from each module that contributes to this cluster, "
+                    "citing rule names, port numbers, binary names, or Sigma IDs precisely.\n"
+                    "- State the combined severity — which is always the MAXIMUM of any individual "
+                    "finding in the cluster, and explain why correlation raises the confidence.\n"
+                    "- Map to a MITRE ATT&CK tactic (e.g. TA0003 Persistence, TA0011 C2).\n\n"
+
+                    "### 0.3 Findings Not Corroborated by Other Modules\n"
+                    "List findings that appear in only ONE module with no cross-module evidence. "
+                    "These are lower-confidence but still actionable. State which module and why "
+                    "corroboration is absent.\n\n"
+
+                    "### 0.4 Audit Coverage Gaps\n"
+                    "Identify what was NOT tested (e.g. packets not captured, hardware not dumped) "
+                    "and what that means for confidence in the findings.\n\n"
+
+                    "### 0.5 Top 3 Immediate Actions\n"
+                    "Numbered list. Each action must reference a specific correlated cluster or "
+                    "finding by name, not a generic recommendation.\n\n"
+
+                    f"═══════════ CORRELATION ANALYSIS ═══════════\n"
+                    f"{corr_ctx}\n"
+                    f"═══════════ FULL BODY SECTIONS ═══════════\n"
+                    f"{body_text[:6000]}\n"   # cap to avoid token overflow
+                    f"══════════════════════════════════════════\n"
+                )
+
+                try:
+                    corr_text = self._groq_call(client, corr_prompt, max_tokens=3000)
+                    # Prepend correlated summary BEFORE the body sections
+                    corr_section = (
+                        f"\n{'='*60}\n"
+                        f"CORRELATED EXECUTIVE SUMMARY\n"
+                        f"{'='*60}\n"
+                        f"{corr_text}"
+                    )
+                    sections.insert(0, corr_section)
+                    self.log(f"  ✔ Correlated summary received ({len(corr_text)} chars)",
+                             tag="success")
+                except Exception as e:
+                    self.log(f"  ✘ Correlation pass failed: {e}", tag="error")
+
+            # ── Build PDF ─────────────────────────────────────────────────
             full_report = "\n".join(sections)
             reports_dir = self._get_reports_dir()
-            filename = os.path.join(reports_dir, f"ForensicReport_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf")
+            filename = os.path.join(
+                reports_dir,
+                f"ForensicReport_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+            )
             self._build_pdf(filename, full_report)
             self.log(f"▸ Report saved: {os.path.abspath(filename)}", tag="success")
 
@@ -1889,6 +2132,12 @@ class ForensicSentinel(ctk.CTk):
                 f"PACKETS: {len(d['packets'])} captured."
             ),
             "firmware": (
+                f"FIRMWARE HASHES:\n"
+                f"  Path   : {d['firmware_hashes'].get('path', 'N/A')}\n"
+                f"  Size   : {d['firmware_hashes'].get('size', 'N/A'):,} bytes\n"
+                f"  MD5    : {d['firmware_hashes'].get('md5', 'N/A')}\n"
+                f"  SHA-1  : {d['firmware_hashes'].get('sha1', 'N/A')}\n"
+                f"  SHA-256: {d['firmware_hashes'].get('sha256', 'N/A')}\n\n"
                 f"BINWALK (first 400 chars):\n{(d['binwalk_output'] or 'Not run.')[:400]}\n\n"
                 f"YARA ({sum(yara_by_rule.values())} hits across {len(yara_by_rule)} rules):\n{yara_str}\n\n"
                 f"QEMU EMULATION:\n{qemu_str}"
@@ -1898,48 +2147,549 @@ class ForensicSentinel(ctk.CTk):
             ),
         }
 
+    def _build_correlation_context(self) -> str:
+        """
+        Cross-reference all audit_data modules and return a structured text block
+        that makes overlapping evidence explicit for the correlation AI pass.
+        """
+        d = self.audit_data
+        lines = []
+
+        # ── 1. Severity inventory across all modules ──────────────────────
+        lines.append("=== SEVERITY INVENTORY (all modules) ===")
+
+        port_high = [p for p in d.get("port_scan", []) if p.get("severity") == "HIGH"]
+        port_med  = [p for p in d.get("port_scan", []) if p.get("severity") == "MEDIUM"]
+        lines.append(f"Network scan   : {len(port_high)} HIGH, {len(port_med)} MEDIUM ports")
+
+        yara_by_rule: dict = {}
+        for h in d.get("yara_hits", []):
+            yara_by_rule.setdefault(h["rule"], 0)
+            yara_by_rule[h["rule"]] += 1
+        lines.append(f"YARA           : {sum(yara_by_rule.values())} hits across {len(yara_by_rule)} rules")
+
+        sig_sev = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+        for s in d.get("sigma_hits", []):
+            sig_sev[s.get("severity", "LOW")] = sig_sev.get(s.get("severity", "LOW"), 0) + 1
+        lines.append(f"Sigma          : {sig_sev}")
+
+        qemu_susp = sum(len(q.get("suspicious", [])) for q in d.get("qemu_analysis", []))
+        lines.append(f"QEMU suspicious: {qemu_susp} flagged patterns")
+        lines.append("")
+
+        # ── 2. Credential-related signals across modules ──────────────────
+        lines.append("=== CLUSTER: CREDENTIAL EXPOSURE ===")
+        cred_yara = {r: c for r, c in yara_by_rule.items()
+                     if any(k in r.lower() for k in
+                            ("credential", "password", "passwd", "key", "secret", "token", "hardcoded"))}
+        if cred_yara:
+            for rule, count in cred_yara.items():
+                lines.append(f"  YARA [{rule}]: {count} hits")
+        cred_sigma = [s for s in d.get("sigma_hits", [])
+                      if any(k in (s.get("title","") + s.get("description","")).lower()
+                             for k in ("credential", "password", "default", "passwd", "key"))]
+        for s in cred_sigma:
+            lines.append(f"  Sigma [{s['severity']}] {s['rule']} — {s['title']}")
+            for m in s.get("matches", [])[:1]:
+                lines.append(f"    evidence: {m['line'][:80]}")
+        cred_qemu = []
+        for q in d.get("qemu_analysis", []):
+            for sus in q.get("suspicious", []):
+                if any(k in sus.lower() for k in ("/etc/shadow", "passwd", "credential", ".key")):
+                    cred_qemu.append(f"  QEMU [{os.path.basename(q.get('binary','?'))}]: {sus[:80]}")
+        lines.extend(cred_qemu)
+        if not cred_yara and not cred_sigma and not cred_qemu:
+            lines.append("  No corroborating evidence across modules.")
+        lines.append("")
+
+        # ── 3. Remote access / backdoor signals ──────────────────────────
+        lines.append("=== CLUSTER: REMOTE ACCESS / BACKDOOR ===")
+        # Telnet/FTP/SSH ports
+        remote_ports = [p for p in d.get("port_scan", [])
+                        if p.get("port") in (21, 22, 23, 2323, 4444, 5555, 6666, 65534)]
+        for p in remote_ports:
+            lines.append(f"  Network [{p['severity']}] port {p['port']} ({p['service']}) {p['version'][:40]}")
+        # Backdoor YARA rules
+        backdoor_yara = {r: c for r, c in yara_by_rule.items()
+                         if any(k in r.lower() for k in ("backdoor", "shell", "reverse", "bind", "c2", "beacon"))}
+        for rule, count in backdoor_yara.items():
+            lines.append(f"  YARA [{rule}]: {count} hits")
+        # Sigma telnet/shell rules
+        remote_sigma = [s for s in d.get("sigma_hits", [])
+                        if any(k in (s.get("title","") + s.get("description","")).lower()
+                               for k in ("telnet", "shell", "backdoor", "remote", "bind", "listen", "reverse"))]
+        for s in remote_sigma:
+            lines.append(f"  Sigma [{s['severity']}] {s['rule']} — {s['title']}")
+            for m in s.get("matches", [])[:1]:
+                lines.append(f"    evidence: {m['line'][:80]}")
+        # QEMU network + suspicious
+        for q in d.get("qemu_analysis", []):
+            for net in q.get("network", [])[:4]:
+                lines.append(f"  QEMU network: {net[:80]}")
+            for sus in q.get("suspicious", []):
+                if any(k in sus.lower() for k in ("execve", "shell", "bind", "listen", "wget", "curl", "base64")):
+                    lines.append(f"  QEMU suspicious: {sus[:80]}")
+        if not remote_ports and not backdoor_yara and not remote_sigma:
+            lines.append("  No corroborating evidence across modules.")
+        lines.append("")
+
+        # ── 4. C2 / download tool signals ────────────────────────────────
+        lines.append("=== CLUSTER: C2 / MALWARE DOWNLOAD ===")
+        c2_yara = {r: c for r, c in yara_by_rule.items()
+                   if any(k in r.lower() for k in ("c2", "beacon", "download", "dropper", "wget", "curl", "url"))}
+        for rule, count in c2_yara.items():
+            lines.append(f"  YARA [{rule}]: {count} hits")
+        c2_sigma = [s for s in d.get("sigma_hits", [])
+                    if any(k in (s.get("title","") + s.get("description","")).lower()
+                           for k in ("download", "c2", "beacon", "exfil", "url", "wget", "curl"))]
+        for s in c2_sigma:
+            lines.append(f"  Sigma [{s['severity']}] {s['rule']} — {s['title']}")
+        c2_qemu = []
+        for q in d.get("qemu_analysis", []):
+            for sus in q.get("suspicious", []):
+                if any(k in sus.lower() for k in ("wget", "curl", "http", "base64", "download")):
+                    c2_qemu.append(f"  QEMU: {sus[:80]}")
+        lines.extend(c2_qemu)
+        if not c2_yara and not c2_sigma and not c2_qemu:
+            lines.append("  No corroborating evidence across modules.")
+        lines.append("")
+
+        # ── 5. Privilege escalation signals ──────────────────────────────
+        lines.append("=== CLUSTER: PRIVILEGE ESCALATION ===")
+        privesc_yara = {r: c for r, c in yara_by_rule.items()
+                        if any(k in r.lower() for k in ("privesc", "privilege", "escalat", "suid", "sudo", "root"))}
+        for rule, count in privesc_yara.items():
+            lines.append(f"  YARA [{rule}]: {count} hits")
+        privesc_qemu = []
+        for q in d.get("qemu_analysis", []):
+            for sus in q.get("suspicious", []):
+                if any(k in sus.lower() for k in ("shadow", "suid", "sudo", "root", "setuid", "chmod")):
+                    privesc_qemu.append(f"  QEMU: {sus[:80]}")
+        lines.extend(privesc_qemu)
+        if not privesc_yara and not privesc_qemu:
+            lines.append("  No corroborating evidence across modules.")
+        lines.append("")
+
+        # ── 6. Coverage gaps ─────────────────────────────────────────────
+        lines.append("=== COVERAGE GAPS ===")
+        if not d.get("packets"):
+            lines.append("  Packets: 0 captured — live traffic analysis not performed.")
+        if not d.get("uart_file"):
+            lines.append("  Hardware: UART/SPI dump not performed — bootloader not examined.")
+        if not d.get("firmware_hashes"):
+            lines.append("  Firmware: no image loaded — all firmware sections are absent.")
+        if not d.get("qemu_analysis"):
+            lines.append("  QEMU: no binaries emulated — dynamic analysis absent.")
+        if not d.get("sigma_hits"):
+            lines.append("  Sigma: no log/config files matched — log analysis absent.")
+        if not d.get("yara_hits"):
+            lines.append("  YARA: no hits — either no firmware loaded or rules not matched.")
+        lines.append("")
+
+        return "\n".join(lines)
+
     def _build_pdf(self, filename: str, ai_text: str):
-        """Build a styled PDF report using ReportLab Platypus."""
-        doc  = SimpleDocTemplate(filename, pagesize=letter,
-                                  leftMargin=0.8*inch, rightMargin=0.8*inch,
-                                  topMargin=0.8*inch,  bottomMargin=0.8*inch)
-        base = getSampleStyleSheet()
-        styles = {
-            "title":   ParagraphStyle("title",   fontName="Helvetica-Bold",  fontSize=20,
-                                       spaceAfter=4,  textColor=colors.HexColor("#00d4ff"),
-                                       alignment=TA_CENTER),
-            "subtitle":ParagraphStyle("subtitle", fontName="Helvetica",       fontSize=11,
-                                       spaceAfter=16, textColor=colors.grey,
-                                       alignment=TA_CENTER),
-            "h1":      ParagraphStyle("h1",       fontName="Helvetica-Bold",  fontSize=13,
-                                       spaceBefore=14, spaceAfter=4,
-                                       textColor=colors.HexColor("#7c3aed")),
-            "body":    ParagraphStyle("body",     fontName="Helvetica",       fontSize=10,
-                                       spaceAfter=4,   leading=14,
-                                       textColor=colors.HexColor("#1a202c")),
-            "mono":    ParagraphStyle("mono",     fontName="Courier",         fontSize=9,
-                                       spaceAfter=2,   leading=12,
-                                       textColor=colors.HexColor("#2d3748")),
+        """
+        Build a styled PDF report from the AI-generated text.
+        The report has three layers:
+          1) A cover page with audit metadata and quick statistics
+          2) Parsed AI content (markdown-ish → real PDF flowables: headings,
+             bullets, tables, bold/italic/code spans)
+          3) Page footer with page numbers and a 'CONFIDENTIAL' classification
+        """
+        doc = SimpleDocTemplate(
+            filename,
+            pagesize=letter,
+            leftMargin=0.8 * inch, rightMargin=0.8 * inch,
+            topMargin=0.8 * inch,  bottomMargin=0.9 * inch,
+            title=f"Forensic Audit Report — {datetime.now().strftime('%Y-%m-%d')}",
+            author=f"ForensicSentinel v{APP_VERSION}",
+        )
+
+        styles = self._build_pdf_styles()
+        story  = []
+
+        # ── Cover page ──
+        story.extend(self._build_pdf_cover(styles))
+        story.append(PageBreak())
+
+        # ── Parsed AI content ──
+        story.extend(self._parse_ai_text_to_flowables(ai_text, styles))
+
+        # Build with page footer (number + classification) on every page
+        doc.build(
+            story,
+            onFirstPage=self._pdf_footer_decoration,
+            onLaterPages=self._pdf_footer_decoration,
+        )
+
+    # ── PDF helpers ────────────────────────────────────────────────────────
+
+    def _build_pdf_styles(self) -> dict:
+        """Return a dict of named ParagraphStyles used across the PDF."""
+        return {
+            "cover_title": ParagraphStyle(
+                "cover_title", fontName="Helvetica-Bold", fontSize=28,
+                textColor=colors.HexColor("#00d4ff"),
+                alignment=TA_CENTER, spaceAfter=8, leading=32,
+            ),
+            "cover_subtitle": ParagraphStyle(
+                "cover_subtitle", fontName="Helvetica", fontSize=14,
+                textColor=colors.HexColor("#4a5568"),
+                alignment=TA_CENTER, spaceAfter=20, leading=18,
+            ),
+            "cover_section": ParagraphStyle(
+                "cover_section", fontName="Helvetica-Bold", fontSize=11,
+                textColor=colors.HexColor("#7c3aed"),
+                alignment=TA_CENTER, spaceBefore=12, spaceAfter=8, leading=14,
+            ),
+            "cover_footer": ParagraphStyle(
+                "cover_footer", fontName="Helvetica-Oblique", fontSize=8,
+                textColor=colors.HexColor("#718096"),
+                alignment=TA_CENTER, leading=11,
+            ),
+            "section_title": ParagraphStyle(
+                "section_title", fontName="Helvetica-Bold", fontSize=16,
+                textColor=colors.HexColor("#00d4ff"),
+                spaceBefore=0, spaceAfter=6, leading=20,
+            ),
+            "h1": ParagraphStyle(
+                "h1", fontName="Helvetica-Bold", fontSize=13,
+                textColor=colors.HexColor("#7c3aed"),
+                spaceBefore=12, spaceAfter=4, leading=16,
+            ),
+            "h2": ParagraphStyle(
+                "h2", fontName="Helvetica-Bold", fontSize=11,
+                textColor=colors.HexColor("#553c9a"),
+                spaceBefore=8, spaceAfter=3, leading=14,
+            ),
+            "body": ParagraphStyle(
+                "body", fontName="Helvetica", fontSize=10,
+                textColor=colors.HexColor("#1a202c"),
+                spaceAfter=4, leading=14, alignment=TA_LEFT,
+            ),
+            "bullet": ParagraphStyle(
+                "bullet", fontName="Helvetica", fontSize=10,
+                textColor=colors.HexColor("#1a202c"),
+                spaceAfter=2, leading=13, leftIndent=14, bulletIndent=4,
+            ),
+            "numbered": ParagraphStyle(
+                "numbered", fontName="Helvetica", fontSize=10,
+                textColor=colors.HexColor("#1a202c"),
+                spaceAfter=3, leading=13, leftIndent=18,
+            ),
+            "table_header": ParagraphStyle(
+                "table_header", fontName="Helvetica-Bold", fontSize=9,
+                textColor=colors.white, leading=11,
+            ),
+            "table_cell": ParagraphStyle(
+                "table_cell", fontName="Helvetica", fontSize=9,
+                textColor=colors.HexColor("#1a202c"), leading=11,
+            ),
         }
 
-        story = [
-            Paragraph("FORENSICSENTINEL V4", styles["title"]),
-            Paragraph(f"IoT Security Audit Report  ·  {datetime.now().strftime('%Y-%m-%d %H:%M')}", styles["subtitle"]),
-            HRFlowable(width="100%", thickness=1, color=colors.HexColor("#00d4ff")),
-            Spacer(1, 12),
+    def _build_pdf_cover(self, styles: dict) -> list:
+        """Cover page: title block, metadata table, audit summary stats."""
+        d = self.audit_data
+
+        # Compute summary stats
+        n_hosts      = len(d.get("network_hosts", []))
+        n_open_ports = sum(1 for p in d.get("port_scan", []) if p.get("state") == "open")
+        n_yara       = len(d.get("yara_hits", []))
+        n_sigma      = len(d.get("sigma_hits", []))
+        n_high       = sum(
+            1 for s in d.get("sigma_hits", [])
+            if s.get("severity") in ("HIGH", "CRITICAL")
+        )
+        n_high      += sum(
+            1 for p in d.get("port_scan", []) if p.get("severity") == "HIGH"
+        )
+        n_packets    = len(d.get("packets", []))
+        n_qemu       = len(d.get("qemu_analysis", []))
+
+        scan_started = d.get("scan_time") or "—"
+        if scan_started != "—":
+            scan_started = scan_started[:19].replace("T", " ")
+
+        elements = [
+            Spacer(1, 1.0 * inch),
+            Paragraph("FORENSICSENTINEL", styles["cover_title"]),
+            Paragraph("IoT Security Forensic Audit Report", styles["cover_subtitle"]),
+            HRFlowable(width="75%", thickness=1.5,
+                       color=colors.HexColor("#00d4ff"), hAlign="CENTER"),
+            Spacer(1, 0.35 * inch),
         ]
 
-        for line in ai_text.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                story.append(Spacer(1, 5))
-            elif stripped.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9.")):
-                story.append(Paragraph(stripped, styles["h1"]))
-            else:
-                style = styles["mono"] if stripped.startswith("|") else styles["body"]
-                story.append(Paragraph(stripped.replace("&", "&amp;").replace("<", "&lt;"), style))
+        # Metadata block
+        meta_rows = [
+            ["Report Generated:", datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
+            ["Target Range:",     d.get("target_range") or "—"],
+            ["Scan Started:",     scan_started],
+            ["Tool Version:",     f"ForensicSentinel v{APP_VERSION}"],
+            ["Analysis Model:",   GROQ_MODEL],
+            ["Standards:",        "NIST SP 800-86  ·  ISO/IEC 27037"],
+        ]
+        meta_tbl = Table(meta_rows, colWidths=[1.7 * inch, 4.0 * inch])
+        meta_tbl.setStyle(TableStyle([
+            ("FONT",        (0, 0), (0, -1), "Helvetica-Bold", 10),
+            ("FONT",        (1, 0), (1, -1), "Helvetica",      10),
+            ("TEXTCOLOR",   (0, 0), (0, -1), colors.HexColor("#7c3aed")),
+            ("TEXTCOLOR",   (1, 0), (1, -1), colors.HexColor("#1a202c")),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("VALIGN",      (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ]))
+        elements.append(meta_tbl)
 
-        doc.build(story)
+        elements.append(Spacer(1, 0.35 * inch))
+        elements.append(HRFlowable(width="75%", thickness=0.5,
+                                    color=colors.HexColor("#cbd5e0"),
+                                    hAlign="CENTER"))
+        elements.append(Paragraph("AUDIT SUMMARY", styles["cover_section"]))
+
+        # Stats grid
+        stats_rows = [
+            ["Hosts Discovered",        str(n_hosts)],
+            ["Open Ports Identified",   str(n_open_ports)],
+            ["YARA Rule Matches",       str(n_yara)],
+            ["Sigma Rules Triggered",   str(n_sigma)],
+            ["HIGH / CRITICAL Findings", str(n_high)],
+            ["Packets Captured",        str(n_packets)],
+            ["Binaries Emulated (QEMU)", str(n_qemu)],
+        ]
+        stats_tbl = Table(stats_rows, colWidths=[2.4 * inch, 0.8 * inch],
+                           hAlign="CENTER")
+        stats_tbl.setStyle(TableStyle([
+            ("FONT",        (0, 0), (0, -1), "Helvetica",      11),
+            ("FONT",        (1, 0), (1, -1), "Helvetica-Bold", 11),
+            ("TEXTCOLOR",   (0, 0), (0, -1), colors.HexColor("#4a5568")),
+            ("TEXTCOLOR",   (1, 0), (1, -1), colors.HexColor("#1a202c")),
+            ("ALIGN",       (1, 0), (1, -1), "RIGHT"),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING",  (0, 0), (-1, -1), 4),
+            ("LINEBELOW",   (0, 0), (-1, -2), 0.25, colors.HexColor("#edf2f7")),
+        ]))
+        elements.append(stats_tbl)
+
+        elements.append(Spacer(1, 0.7 * inch))
+        elements.append(HRFlowable(width="75%", thickness=0.5,
+                                    color=colors.HexColor("#cbd5e0"),
+                                    hAlign="CENTER"))
+        elements.append(Spacer(1, 0.15 * inch))
+        elements.append(Paragraph(
+            "This report was generated by ForensicSentinel, an automated IoT security audit "
+            "toolkit, and synthesised by a large language model from raw audit evidence. "
+            "Findings should be independently verified before legal or compliance use. "
+            "Evidence integrity should be validated per NIST SP 800-86 §3.2.",
+            styles["cover_footer"]
+        ))
+
+        return elements
+
+    def _parse_ai_text_to_flowables(self, ai_text: str, styles: dict) -> list:
+        """
+        Convert the markdown-ish AI output into ReportLab flowables.
+        Handles: === SECTION === banners, ## H1 / ### H2 headings, - bullets,
+        | pipe | tables |, **bold**, *italic*, `inline code`, blank lines,
+        and numbered list items.
+        """
+        elements   = []
+        lines      = ai_text.splitlines()
+        i          = 0
+        first_sec  = True
+
+        while i < len(lines):
+            line     = lines[i]
+            stripped = line.strip()
+
+            # ── Banner: a row of '=' followed by SECTION TITLE followed by '=' row
+            if stripped and all(c == "=" for c in stripped) and len(stripped) >= 5:
+                # Look ahead for title + closing bar
+                if i + 1 < len(lines):
+                    title = lines[i + 1].strip()
+                    if title and not title.startswith(("=", "#", "-", "|")):
+                        # Page break BEFORE each new section, except the very first
+                        if not first_sec:
+                            elements.append(PageBreak())
+                        first_sec = False
+                        elements.append(Paragraph(title, styles["section_title"]))
+                        elements.append(HRFlowable(
+                            width="100%", thickness=1.2,
+                            color=colors.HexColor("#7c3aed")
+                        ))
+                        elements.append(Spacer(1, 10))
+                        i += 2
+                        # Skip the trailing '===' line if present
+                        if i < len(lines) and all(c == "=" for c in lines[i].strip()) \
+                                and lines[i].strip():
+                            i += 1
+                        continue
+
+            # ── ### Subheading (H2)
+            if stripped.startswith("### "):
+                text = stripped[4:].strip()
+                elements.append(Paragraph(self._md_inline(text), styles["h2"]))
+                i += 1
+                continue
+
+            # ── ## Heading (H1)
+            if stripped.startswith("## "):
+                text = stripped[3:].strip()
+                elements.append(Paragraph(self._md_inline(text), styles["h1"]))
+                i += 1
+                continue
+
+            # ── # Heading (rare from this prompt — treat as H1)
+            if stripped.startswith("# "):
+                text = stripped[2:].strip()
+                elements.append(Paragraph(self._md_inline(text), styles["h1"]))
+                i += 1
+                continue
+
+            # ── Bullet list — collect contiguous bullet lines
+            if stripped.startswith(("- ", "* ")):
+                bullet_items = []
+                while i < len(lines) and lines[i].strip().startswith(("- ", "* ")):
+                    bullet_text = lines[i].strip()[2:].strip()
+                    bullet_items.append(ListItem(
+                        Paragraph(self._md_inline(bullet_text), styles["bullet"]),
+                        leftIndent=18, bulletColor=colors.HexColor("#7c3aed"),
+                    ))
+                    i += 1
+                elements.append(ListFlowable(
+                    bullet_items, bulletType="bullet", start="•",
+                    leftIndent=18, bulletFontSize=10,
+                ))
+                elements.append(Spacer(1, 4))
+                continue
+
+            # ── Pipe-delimited table
+            if stripped.startswith("|") and stripped.endswith("|") \
+                    and stripped.count("|") >= 2:
+                tbl_lines = []
+                while i < len(lines) and lines[i].strip().startswith("|") \
+                        and lines[i].strip().endswith("|"):
+                    tbl_lines.append(lines[i].strip())
+                    i += 1
+                tbl = self._build_pdf_table(tbl_lines, styles)
+                if tbl:
+                    elements.append(tbl)
+                    elements.append(Spacer(1, 8))
+                continue
+
+            # ── Numbered list line (1. / 2. / etc.) — render with hanging indent
+            if (len(stripped) > 2 and stripped[0].isdigit()
+                    and stripped[1] in ".)" and stripped[2] == " "):
+                elements.append(Paragraph(self._md_inline(stripped), styles["numbered"]))
+                i += 1
+                continue
+
+            # ── Blank line → small vertical space
+            if not stripped:
+                elements.append(Spacer(1, 4))
+                i += 1
+                continue
+
+            # ── Default: body paragraph
+            elements.append(Paragraph(self._md_inline(stripped), styles["body"]))
+            i += 1
+
+        return elements
+
+    def _md_inline(self, text: str) -> str:
+        """
+        Convert inline markdown (**bold**, *italic*, `code`) into ReportLab's
+        XML-ish inline tags. Escapes &, <, > first to avoid breaking the XML.
+        """
+        import re
+        text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        # **bold** — handled first so * inside doesn't trigger italic
+        text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+        # *italic* — single-asterisk, non-greedy, not bordered by other asterisks
+        text = re.sub(r"(?<![*\w])\*(?!\*)([^*\n]+?)\*(?!\*)", r"<i>\1</i>", text)
+        # `inline code`
+        text = re.sub(
+            r"`([^`\n]+)`",
+            r'<font face="Courier" size="9" color="#2d3748">\1</font>',
+            text
+        )
+        return text
+
+    def _build_pdf_table(self, lines: list, styles: dict):
+        """
+        Build a styled Table from pipe-delimited markdown lines.
+        Returns None if the input doesn't parse into at least one row.
+        """
+        rows = []
+        for line in lines:
+            # Skip pure separator rows like | --- | --- |
+            cleaned = line.strip().strip("|").replace("|", "").replace(":", "").strip()
+            if cleaned and all(c in "- " for c in cleaned):
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            rows.append(cells)
+
+        if not rows:
+            return None
+
+        # Normalise to a consistent column count (use max found)
+        ncol = max(len(r) for r in rows)
+        for r in rows:
+            while len(r) < ncol:
+                r.append("")
+
+        # Convert each cell to a Paragraph so it wraps nicely
+        data = []
+        for r_idx, row in enumerate(rows):
+            style = styles["table_header"] if r_idx == 0 else styles["table_cell"]
+            data.append([Paragraph(self._md_inline(c), style) for c in row])
+
+        # Distribute available width evenly across columns
+        usable_width = letter[0] - 1.6 * inch
+        col_widths   = [usable_width / ncol] * ncol
+
+        tbl = Table(data, colWidths=col_widths, repeatRows=1)
+        tbl.setStyle(TableStyle([
+            # Header row
+            ("BACKGROUND",  (0, 0), (-1, 0), colors.HexColor("#7c3aed")),
+            ("TEXTCOLOR",   (0, 0), (-1, 0), colors.white),
+            # Body
+            ("VALIGN",      (0, 0), (-1, -1), "TOP"),
+            ("FONTSIZE",    (0, 0), (-1, -1), 9),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING",(0, 0), (-1, -1), 6),
+            ("TOPPADDING",  (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            # Zebra striping on body rows
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+             [colors.white, colors.HexColor("#f7fafc")]),
+            # Grid
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e0")),
+        ]))
+        return tbl
+
+    def _pdf_footer_decoration(self, canvas, doc):
+        """Draw the page footer: rule, tool tag, classification, page number."""
+        canvas.saveState()
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#a0aec0"))
+
+        page_w = letter[0]
+        y_rule = 0.6 * inch
+        y_text = 0.4 * inch
+
+        canvas.setStrokeColor(colors.HexColor("#cbd5e0"))
+        canvas.setLineWidth(0.4)
+        canvas.line(0.8 * inch, y_rule, page_w - 0.8 * inch, y_rule)
+
+        canvas.drawString(0.8 * inch, y_text,
+                          f"ForensicSentinel v{APP_VERSION}")
+        canvas.drawCentredString(page_w / 2, y_text,
+                                  "CONFIDENTIAL — FORENSIC EVIDENCE")
+        canvas.drawRightString(page_w - 0.8 * inch, y_text,
+                               f"Page {doc.page}")
+
+        canvas.restoreState()
 
     # ─────────────────────────────────────────────────────────────────────────
     #  UTILITY
