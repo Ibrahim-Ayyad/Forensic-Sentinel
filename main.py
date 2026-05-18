@@ -23,8 +23,8 @@ from reportlab.platypus import (
 )
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 
-# ─── CONFIGURATION ────────────────────────────────────────────
-GROQ_API_KEY    = os.environ.get("GROQ_API_KEY", "")
+# ─── CONFIGURATION ───────────────────────────────────────────────────────────
+GROQ_API_KEY    = os.environ.get("GROQ_API_KEY", "test")
 GROQ_MODEL      = "llama-3.3-70b-versatile"
 APP_NAME        = "ForensicSentinel V4"
 APP_VERSION     = "4.4.0"
